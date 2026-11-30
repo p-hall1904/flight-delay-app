@@ -322,9 +322,6 @@ python tests/smoke_test.py
 
 This runs offline with synthetic data. It checks the local-to-UTC time conversion, the weather join, training and scoring, model packaging, and the endpoint handlers (including a request with no weather at all). It needs `pandas`, `scikit-learn` and `joblib`. It does not test AWS permissions, the state machine or the deployed endpoint.
 
-## Cost
-
-A near-idle system costs very little. A training run bills for a few minutes of one instance, and the Lambdas and API Gateway cost fractions of a cent per call. The serverless endpoint bills only while handling requests. Old SageMaker models and endpoint configs accumulate with each promotion but cost nothing by themselves.
 
 ## Troubleshooting
 
