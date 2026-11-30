@@ -87,16 +87,3 @@ you're done. The pipeline and endpoint keep working without it.
 python tests/smoke_test.py
 ```
 
-## Known gaps / next steps
-
-- **Not deployed or tested against a live AWS account.** The smoke test covers
-  the data join, training, model packaging and inference handlers. IAM,
-  the state machine and the endpoint wiring are untested until you deploy.
-- The API is **open** (throttled only by API Gateway defaults). Add an IAM or
-  JWT authorizer or an API key before exposing it.
-- Old SageMaker models and endpoint configs accumulate with each promotion.
-  Add a cleanup step or lifecycle process if that matters.
-- Model uses weather only. Scheduled hour, day of week and airline would
-  likely help a lot, but need a flight-specific request.
-- S3 -> state machine trigger on new BTS upload is not wired (would need
-  EventBridge notifications enabled on the existing bucket).
