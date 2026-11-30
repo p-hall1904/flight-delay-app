@@ -1,93 +1,102 @@
-# Flight Delay Prediction
+# Serverless flight delay prediction (KCLT)
 
-This project predicts the chance that a flight leaving Charlotte Douglas International Airport (KCLT) will be delayed, using aviation weather data. Weather delays can often be spotted hours ahead from the same data pilots use, so the goal is to warn travelers earlier than the airline usually does.
-
-Group 10
-Parker Hall, Chris Loor-Luna, Adithya Raman, Sonia Sun
-
-## How it works
-
-We pull weather observations (METAR) and store them in Amazon S3. For training, we match each historical flight from the BTS On-Time Performance database to the last weather reading before its scheduled departure, and label it delayed if it left 15 or more minutes late (the DOT's own cutoff). A random forest is trained on that table, and then it can score current weather and give a delay probability. We also check its accuracy over time and retrain if it drops.
-
-Everything is in one notebook: flight_delay_prediction.ipynb
-
-## How to install
-
-You need Python 3 and these libraries:
-
-- requests
-- pandas
-- numpy
-- matplotlib
-- boto3
-- joblib
-- scikit-learn
-
-Install them with:
+Serverless port of `flight_delay_prediction.ipynb`.
 
 ```
-pip install -r requirements.txt
+EventBridge (hourly) ──> Lambda collect_weather ──> S3 raw/weather/live/
+
+EventBridge (monthly) ─> Step Functions ─> SageMaker training job ─> Lambda promote_model
+                                            (train.py, ml.m5.large)    │ compares vs deployed model,
+                                                                       │ publishes CloudWatch metrics,
+S3 raw/bts/*.csv ──────────────────────────^                           ▼ creates/updates endpoint
+                                                              SageMaker Serverless Inference
+                                                                       ▲
+Client ──> API Gateway (HTTP API) ──> Lambda predict ─────────────────┘
+                                          └─ fetches live METAR if none supplied
 ```
 
-or directly:
+Nothing is always-on: Lambdas, Step Functions and the serverless endpoint
+bill per use; the training instance exists only for the duration of a job.
 
-```
-pip install requests pandas numpy matplotlib boto3 joblib scikit-learn
-```
+## Deploy
 
-AWS is optional to get started. Without credentials the code saves and reads weather files from the local data/ folder instead of S3. If you want to use S3 and CloudWatch, set up a bucket and an IAM user, run `aws configure`, and then set S3_BUCKET and AWS_REGION at the top of the notebook. Don't put your keys in the notebook.
+Prereqs: AWS CLI + SAM CLI configured for the region of your bucket (us-east-2).
 
-## Get started
-
-This trains the model on one month of data.
-
-1. Go to the BTS On-Time Performance database (https://www.transtats.bts.gov/DL_SelectFields.asp?gnoyr_VQ=FGJ) and download one month of flights for CLT. Make sure the columns FL_DATE, ORIGIN, CRS_DEP_TIME, DEP_DELAY and CANCELLED are included.
-2. Put the CSV in a data/ folder next to the notebook and name it like T_ONTIME_REPORTING-January.csv.
-3. Open flight_delay_prediction.ipynb and run it top to bottom.
-
-The notebook loads your flight file, works out the date range, downloads the matching historical weather from the Iowa Environmental Mesonet, builds the features, trains the model, and prints accuracy, precision and recall. The trained model is saved to models/delay_model.joblib.
-
-To get a prediction for right now:
-
-```python
-live_weather = collect_weather_data()
-latest = live_weather.iloc[-1].to_dict()
-print(predict_delay(latest, model))
+```bash
+BUCKET=uncc-dtsc-weatherapp-bucket ALERT_EMAIL=you@example.com ./deploy.sh
+aws s3 cp data/ s3://$BUCKET/raw/bts/ --recursive --exclude '*' --include 'T_ONTIME_REPORTING*.csv'
+aws stepfunctions start-execution --state-machine-arn <StateMachineArn output>
 ```
 
-There is also example code in [bin/run_example.py](bin/run_example.py).
+First run trains, finds no deployed model, promotes, and creates the endpoint
+(a few minutes). After that:
 
-## Main functions
+```bash
+curl "<PredictUrl>"                                   # uses live KCLT METAR
+curl -X POST "<PredictUrl>" -d '{"temp_c":8,"dewpoint_c":7.5,"wind_speed_kt":14,"visibility_sm":0.5,"weather_string":"BR"}'
+```
 
-- collect_weather_data(): gets recent METAR observations for KCLT from the Aviation Weather Center API.
-- collect_historical_weather_data(): gets older weather for a date range from the IEM archive, and converts the units to match the live data (Celsius and hPa).
-- store_data_s3(): uploads weather data to S3 as a timestamped JSON file, or saves it locally if S3 isn't set up.
-- load_data_from_s3(): reads all the saved weather files back into one table.
-- load_flight_delay_data(): loads the BTS CSVs, keeps only flights leaving CLT, drops cancelled flights, and adds the delayed label.
-- preprocess_data(): matches each flight to the closest earlier weather reading (within 2 hours), builds the features, and fills in missing values.
-- train_model(): splits the data 80/20, trains the random forest, prints the metrics, saves the model, and plots feature importances.
-- predict_delay(): takes one weather reading and returns the probability of a delay.
-- monitor_model(): checks accuracy on new data and sends it to CloudWatch if it can.
-- retrain_model(): retrains on new data and only keeps the new model if it's better.
+If you deploy to a region other than us-east-2, override `SklearnImageUri`.
+Check the URI with `sagemaker.image_uris.retrieve("sklearn", "<region>", "1.2-1")`.
 
-## Model
+Retraining runs monthly (`RetrainSchedule`); drop in a new BTS CSV first.
+Run it any time with `start-execution`.
 
-A scikit-learn RandomForestClassifier with 200 trees and max depth 6. The features are temperature, dewpoint, wind speed, visibility, altimeter setting, and flags for low visibility, wind gusts and reported weather conditions like rain or storms. Delayed flights are the minority, so we look at precision and recall and not just accuracy.
+## Mapping from the notebook
 
-## Monitoring and retraining
+| Notebook | Serverless |
+|---|---|
+| `collect_weather_data` / `store_data_s3` | `functions/collect_weather` (EventBridge, hourly) |
+| `load_data`, `preprocess_data`, `train_model` | `training/train.py` on SageMaker |
+| `predict_delay` | `functions/predict` -> SageMaker serverless endpoint |
+| `monitor_model` / `retrain_model` | training job scores the *deployed* model on the newest holdout; `functions/promote_model` publishes metrics and promotes |
 
-monitor_model() logs a ModelAccuracy number to CloudWatch. If it falls below 0.70, retrain_model() runs. BTS data comes out about two months late, so this is meant to be checked monthly when new data is released.
+## Behaviour changes (deliberate)
 
-## Limitations
+1. **Timezone fix.** BTS `CRS_DEP_TIME` is local time; the notebook joined it
+   to UTC weather, misaligning every flight by 4-5 hours. `train.py` converts
+   America/New_York -> UTC. The smoke test shows the model's AUC collapsing
+   from ~0.79 to ~0.54 when this alignment is wrong.
+2. **Time-ordered holdout** (train on the past, validate on the latest 20%)
+   instead of a random split, so evaluation reflects real forecasting.
+3. **Promotion uses ROC AUC**, not accuracy. Most flights are on time, so
+   accuracy rewards predicting "never delayed".
+4. **Monitoring measures the deployed model on new data**, rather than
+   training accuracy on the training set. A CloudWatch alarm
+   (`DeployedModelRocAuc` < `AucAlarmThreshold`) emails `AlertEmail`.
+5. **One feature module** (`features.py`) shared by training and serving, and
+   training medians are stored in the model, so missing inputs at prediction
+   time are imputed the same way as in training.
 
-- Only works for departures from KCLT right now.
-- The weather match uses the closest reading within 2 hours, which could be finer.
-- CloudWatch gets the metric but no alarm or alert (like SNS) is set up yet.
+## Notebook workflow
 
-## Questions
+`flight_delay_control.ipynb` is the interactive front end for this stack. Run it in
+SageMaker Studio (JupyterLab) or locally with AWS credentials, from the project root.
+It reads everything from the deployed CloudFormation stack, so deploy first.
 
-Contact: [Parker Hall: phall19@charlotte.edu , Chris Loor-Luna: cloorlun@charlotte.edu, Adithya Raman: araman1@charlotte.edu, Sonia Sun: ssun8@charlotte.edu]
+Typical loop: explore and tweak features locally (section 3, uses the real
+`training/` code), re-run the "publish code" cell, launch a SageMaker training job
+(section 4), promote, then test with the API (section 6).
 
-## License
+The notebook is the only part that is not serverless: stop your Studio space when
+you're done. The pipeline and endpoint keep working without it.
 
-MIT License, see the [LICENSE](LICENSE) file.
+## Test locally (no AWS needed)
+
+```bash
+python tests/smoke_test.py
+```
+
+## Known gaps / next steps
+
+- **Not deployed or tested against a live AWS account.** The smoke test covers
+  the data join, training, model packaging and inference handlers. IAM,
+  the state machine and the endpoint wiring are untested until you deploy.
+- The API is **open** (throttled only by API Gateway defaults). Add an IAM or
+  JWT authorizer or an API key before exposing it.
+- Old SageMaker models and endpoint configs accumulate with each promotion.
+  Add a cleanup step or lifecycle process if that matters.
+- Model uses weather only. Scheduled hour, day of week and airline would
+  likely help a lot, but need a flight-specific request.
+- S3 -> state machine trigger on new BTS upload is not wired (would need
+  EventBridge notifications enabled on the existing bucket).

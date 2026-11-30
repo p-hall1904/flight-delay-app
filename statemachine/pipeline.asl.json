@@ -1,0 +1,85 @@
+{
+  "Comment": "Train a flight-delay model on SageMaker, then promote it if it beats the deployed one.",
+  "StartAt": "TrainModel",
+  "States": {
+    "TrainModel": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sagemaker:createTrainingJob.sync",
+      "Parameters": {
+        "TrainingJobName.$": "States.Format('flight-delay-{}', States.UUID())",
+        "RoleArn": "${SageMakerRoleArn}",
+        "AlgorithmSpecification": {
+          "TrainingImage": "${ImageUri}",
+          "TrainingInputMode": "File",
+          "MetricDefinitions": [
+            {"Name": "validation:auc", "Regex": "validation_auc=([0-9\\.]+)"},
+            {"Name": "validation:accuracy", "Regex": "validation_accuracy=([0-9\\.]+)"},
+            {"Name": "validation:precision", "Regex": "validation_precision=([0-9\\.]+)"},
+            {"Name": "validation:recall", "Regex": "validation_recall=([0-9\\.]+)"},
+            {"Name": "current:auc", "Regex": "current_auc=([0-9\\.]+)"}
+          ]
+        },
+        "InputDataConfig": [
+          {
+            "ChannelName": "bts",
+            "ContentType": "text/csv",
+            "DataSource": {
+              "S3DataSource": {
+                "S3DataType": "S3Prefix",
+                "S3Uri": "s3://${BucketName}/raw/bts/",
+                "S3DataDistributionType": "FullyReplicated"
+              }
+            }
+          }
+        ],
+        "OutputDataConfig": {"S3OutputPath": "s3://${BucketName}/models/jobs"},
+        "ResourceConfig": {"InstanceCount": 1, "InstanceType": "${TrainingInstanceType}", "VolumeSizeInGB": 10},
+        "StoppingCondition": {"MaxRuntimeInSeconds": 1800},
+        "HyperParameters": {
+          "sagemaker_program": "\"train.py\"",
+          "sagemaker_submit_directory": "\"${CodeS3Uri}\"",
+          "sagemaker_region": "\"${Region}\"",
+          "bucket": "\"${BucketName}\"",
+          "station": "\"CLT\"",
+          "delay_threshold": "15"
+        }
+      },
+      "ResultPath": "$.training",
+      "Retry": [
+        {
+          "ErrorEquals": ["SageMaker.AmazonSageMakerException", "SageMaker.ResourceLimitExceededException"],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "PipelineFailed"}],
+      "Next": "PromoteModel"
+    },
+    "PromoteModel": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${PromoteFunctionArn}",
+        "Payload": {"training_job_name.$": "$.training.TrainingJobName"}
+      },
+      "ResultSelector": {"result.$": "$.Payload"},
+      "ResultPath": "$.promotion",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "PipelineFailed"}],
+      "End": true
+    },
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "FlightDelayPipelineFailed",
+      "Cause": "Training or promotion step failed; see the execution history."
+    }
+  }
+}

@@ -1,0 +1,232 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless flight delay prediction for KCLT (Lambda + SageMaker + Step Functions)
+
+Parameters:
+  BucketName:
+    Type: String
+    Default: uncc-dtsc-weatherapp-bucket
+    Description: Existing S3 bucket (raw/bts/, raw/weather/, code/ and models/ prefixes are used)
+  SklearnImageUri:
+    Type: String
+    Default: 257758044811.dkr.ecr.us-east-2.amazonaws.com/sagemaker-scikit-learn:1.2-1-cpu-py3
+    Description: >-
+      SageMaker scikit-learn container for YOUR region. Verify with
+      sagemaker.image_uris.retrieve("sklearn", "<region>", "1.2-1").
+  EndpointName:
+    Type: String
+    Default: flight-delay-endpoint
+    AllowedPattern: "[a-z0-9-]+"
+  RetrainSchedule:
+    Type: String
+    Default: cron(0 12 10 * ? *)
+    Description: When to retrain (default 10th of each month, 12:00 UTC, after new BTS data lands)
+  MinAucImprovement:
+    Type: String
+    Default: "0.0"
+    Description: Candidate must beat the deployed model's ROC AUC by this much to be promoted
+  TrainingInstanceType:
+    Type: String
+    Default: ml.m5.large
+    Description: SageMaker training instance. Must have a non-zero quota in Service Quotas ("... for training job usage").
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional. Email notified when the deployed model's ROC AUC drops below the threshold
+  AucAlarmThreshold:
+    Type: String
+    Default: "0.60"
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        BUCKET: !Ref BucketName
+
+Resources:
+  # ------------------------------------------------------------- SageMaker role
+  SageMakerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sagemaker.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: flight-delay-sagemaker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub arn:aws:s3:::${BucketName}/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${BucketName}
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: "*"
+              - Effect: Allow
+                Action: [cloudwatch:PutMetricData]
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:GetAuthorizationToken]
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:GetDownloadUrlForLayer, ecr:BatchGetImage]
+                Resource: "*"
+
+  # ------------------------------------------------------------------ Lambdas
+  CollectWeatherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/collect_weather/
+      Handler: app.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub arn:aws:s3:::${BucketName}/raw/weather/*
+      Events:
+        Hourly:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 hour)
+
+  PromoteModelFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/promote_model/
+      Handler: app.lambda_handler
+      Timeout: 120
+      Environment:
+        Variables:
+          ENDPOINT_NAME: !Ref EndpointName
+          SAGEMAKER_ROLE_ARN: !GetAtt SageMakerExecutionRole.Arn
+          IMAGE_URI: !Ref SklearnImageUri
+          MIN_IMPROVEMENT: !Ref MinAucImprovement
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource:
+                - !Sub arn:aws:s3:::${BucketName}/models/*
+            - Effect: Allow
+              Action:
+                - sagemaker:DescribeTrainingJob
+                - sagemaker:CreateModel
+                - sagemaker:CreateEndpointConfig
+                - sagemaker:CreateEndpoint
+                - sagemaker:UpdateEndpoint
+                - sagemaker:DescribeEndpoint
+                - sagemaker:AddTags
+              Resource: "*"
+            - Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt SageMakerExecutionRole.Arn
+              Condition:
+                StringEquals:
+                  iam:PassedToService: sagemaker.amazonaws.com
+            - Effect: Allow
+              Action: cloudwatch:PutMetricData
+              Resource: "*"
+
+  PredictFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/predict/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          ENDPOINT_NAME: !Ref EndpointName
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: sagemaker:InvokeEndpoint
+              Resource: !Sub arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/${EndpointName}
+      Events:
+        Live:
+          Type: HttpApi
+          Properties: {Path: /predict, Method: GET}
+        Custom:
+          Type: HttpApi
+          Properties: {Path: /predict, Method: POST}
+
+  # ---------------------------------------------------------------- Pipeline
+  PipelineStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      DefinitionUri: statemachine/pipeline.asl.json
+      DefinitionSubstitutions:
+        SageMakerRoleArn: !GetAtt SageMakerExecutionRole.Arn
+        ImageUri: !Ref SklearnImageUri
+        TrainingInstanceType: !Ref TrainingInstanceType
+        BucketName: !Ref BucketName
+        CodeS3Uri: !Sub s3://${BucketName}/code/sourcedir.tar.gz
+        Region: !Ref AWS::Region
+        PromoteFunctionArn: !GetAtt PromoteModelFunction.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref PromoteModelFunction
+        - Statement:
+            - Effect: Allow
+              Action: [sagemaker:CreateTrainingJob, sagemaker:DescribeTrainingJob,
+                       sagemaker:StopTrainingJob, sagemaker:AddTags, sagemaker:ListTags]
+              Resource: "*"
+            - Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt SageMakerExecutionRole.Arn
+              Condition:
+                StringEquals:
+                  iam:PassedToService: sagemaker.amazonaws.com
+            # Required by the .sync integration to watch the training job
+            - Effect: Allow
+              Action: [events:PutTargets, events:PutRule, events:DescribeRule]
+              Resource: !Sub arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForSageMakerTrainingJobsRule
+      Events:
+        Retrain:
+          Type: Schedule
+          Properties:
+            Schedule: !Ref RetrainSchedule
+
+  # -------------------------------------------------------------- Monitoring
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  DeployedModelDegradedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlertEmail
+    Properties:
+      AlarmDescription: Deployed model's ROC AUC on the newest data fell below the threshold
+      Namespace: FlightDelayPrediction
+      MetricName: DeployedModelRocAuc
+      Statistic: Minimum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: !Ref AucAlarmThreshold
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+Outputs:
+  PredictUrl:
+    Value: !Sub https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/predict
+  StateMachineArn:
+    Value: !Ref PipelineStateMachine
+  SageMakerRoleArn:
+    Value: !GetAtt SageMakerExecutionRole.Arn
+  PromoteFunctionName:
+    Value: !Ref PromoteModelFunction
